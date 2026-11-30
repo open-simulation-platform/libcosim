@@ -25,6 +25,7 @@
 #include <gsl/span>
 
 #include <algorithm>
+#include <cerrno>
 #include <charconv>
 #include <cmath>
 #include <cstdint>
@@ -33,6 +34,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <sstream>
 #include <stdexcept>
@@ -190,6 +192,60 @@ T parse_int(const std::string& s)
     }
 }
 
+float parse_validation_float32(const std::string& literal)
+{
+    errno = 0;
+    char* end = nullptr;
+    const float value = std::strtof(literal.c_str(), &end);
+    if (end == literal.c_str() || end != literal.c_str() + literal.size()) {
+        throw std::invalid_argument("Invalid Float32 literal: " + literal);
+    }
+    // strtof may report ERANGE for a correctly rounded subnormal or zero.
+    if (errno == ERANGE && std::abs(value) > std::numeric_limits<float>::min()) {
+        throw std::out_of_range("Float32 literal out of range: " + literal);
+    }
+    if (errno != 0 && errno != ERANGE) {
+        throw std::runtime_error("Failed to parse Float32 literal: " + literal);
+    }
+    return value;
+}
+
+template<typename Exception>
+void require_rejected_float32(const std::string& literal)
+{
+    try {
+        parse_validation_float32(literal);
+    } catch (const Exception&) {
+        return;
+    }
+    throw std::runtime_error("Expected rejection of Float32 literal: " + literal);
+}
+
+void check_float32_parser()
+{
+    const auto require_value = [](const char* literal, float expected) {
+        if (parse_validation_float32(literal) != expected) {
+            throw std::runtime_error(std::string("Incorrect Float32 value: ") + literal);
+        }
+    };
+    const auto denorm = std::numeric_limits<float>::denorm_min();
+    require_value("1e-45", denorm);
+    require_value("1.40129846e-45", denorm);
+    require_value("-1e-45", -denorm);
+    require_value("1.17549435e-38", std::numeric_limits<float>::min());
+    require_value("3.4028235e+38", std::numeric_limits<float>::max());
+    require_value("0.33333334", 0.33333334F);
+    require_value("1e-100", 0.0F);
+    if (!std::signbit(parse_validation_float32("-0.0")) || std::signbit(parse_validation_float32("0.0"))) {
+        throw std::runtime_error("Float32 zero sign was not preserved");
+    }
+    require_rejected_float32<std::invalid_argument>("");
+    require_rejected_float32<std::invalid_argument>("abc");
+    require_rejected_float32<std::invalid_argument>("1.0junk");
+    require_rejected_float32<std::out_of_range>("3.5e38");
+    require_rejected_float32<std::out_of_range>("-3.5e38");
+}
+
 /// Builds an owning `variable_value` of `type` from text literals with the given shape.
 variable_value make_value(variable_type type, const std::vector<std::string>& lits, std::vector<std::uint64_t> dims)
 {
@@ -203,7 +259,7 @@ variable_value make_value(variable_type type, const std::vector<std::string>& li
     };
     switch (type) {
         case variable_type::real: return fill(real_values{}, [](const std::string& s) { return std::stod(s); });
-        case variable_type::float32: return fill(float32_values{}, [](const std::string& s) { return std::stof(s); });
+        case variable_type::float32: return fill(float32_values{}, parse_validation_float32);
         case variable_type::integer: return fill(integer_values{}, [](const std::string& s) { return parse_int<int>(s); });
         case variable_type::int8: return fill(int8_values{}, [](const std::string& s) { return parse_int<std::int8_t>(s); });
         case variable_type::uint8: return fill(uint8_values{}, [](const std::string& s) { return parse_int<std::uint8_t>(s); });
@@ -313,7 +369,7 @@ bool literals_equal(variable_type type, const std::string& expected, const std::
         switch (type) {
             case variable_type::real: ok = std::stod(ev[i]) == std::stod(av[i]); break;
             case variable_type::float32:
-                ok = float_bits(std::stof(ev[i])) == float_bits(std::stof(av[i]));
+                ok = float_bits(parse_validation_float32(ev[i])) == float_bits(parse_validation_float32(av[i]));
                 break;
             case variable_type::boolean: ok = parse_bool(ev[i]) == parse_bool(av[i]); break;
             case variable_type::uint64: ok = std::stoull(ev[i]) == std::stoull(av[i]); break;
@@ -325,6 +381,22 @@ bool literals_equal(variable_type type, const std::string& expected, const std::
         }
     }
     return true;
+}
+
+void check_float32_validation()
+{
+    check_float32_parser();
+    const auto value = make_value(variable_type::float32, {"1e-45"}, {});
+    if (std::get<float32_values>(value.values()).values.at(0) != std::numeric_limits<float>::denorm_min()) {
+        throw std::runtime_error("Float32 stimulus did not retain the smallest subnormal");
+    }
+    std::string why;
+    if (!literals_equal(variable_type::float32, "1e-45", "1.40129846e-45", why)) {
+        throw std::runtime_error("Equivalent Float32 subnormals did not match: " + why);
+    }
+    if (literals_equal(variable_type::float32, "-0.0", "0.0", why)) {
+        throw std::runtime_error("Float32 comparison did not distinguish signed zeros");
+    }
 }
 
 struct table
@@ -572,6 +644,7 @@ int main(int argc, char** argv)
         return 2;
     }
     try {
+        check_float32_validation();
         return run(argv[1]);
     } catch (const std::exception& e) {
         std::cerr << "ERROR: " << e.what() << '\n';
