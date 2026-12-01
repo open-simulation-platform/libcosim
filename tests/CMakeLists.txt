@@ -34,25 +34,54 @@ if(NOT EXISTS "${REFERENCE_FMUS_SOURCE_DIR}/CMakeLists.txt")
     endif()
 endif()
 
+# Package the FMI 2 test FMUs that we build ourselves for the platform that
+# FMI Library looks for binaries for. This is the x86 platform name (e.g.
+# "linux64") or, on other platforms, the FMI 3 platform tuple (e.g.
+# "aarch64-darwin") if FMI Library was built accordingly. A stock FMI Library
+# build uses the x86 platform name on every 64-bit platform, e.g. darwin64 on
+# Apple silicon too.
+find_file(fmilib_config_header "fmilib_config.h"
+    PATHS ${FMILibrary_INCLUDE_DIRS}
+    NO_DEFAULT_PATH
+    REQUIRED)
+file(STRINGS "${fmilib_config_header}" fmi2_platform_define
+    REGEX "^#define FMI2_PLATFORM ")
+string(REGEX REPLACE "^#define FMI2_PLATFORM \"([^\"]*)\".*$" "\\1"
+    FMI2_TEST_PLATFORM "${fmi2_platform_define}")
+if(NOT FMI2_TEST_PLATFORM)
+    message(FATAL_ERROR
+        "Could not read FMI2_PLATFORM from ${fmilib_config_header}")
+endif()
+message(STATUS "FMI 2 test platform: ${FMI2_TEST_PLATFORM}")
+
 set(REFERENCE_FMUS_V2_BINARY_DIR
     "${CMAKE_CURRENT_BINARY_DIR}/reference-fmus-v2-build")
 set(REFERENCE_FMUS_V2_STAMP_DIR
     "${CMAKE_CURRENT_BINARY_DIR}/reference-fmus-v2-stamp-${REFERENCE_FMUS_VERSION}")
-set(reference_fmus_v2_extra_args)
+# Reference-FMUs names the platform folder after FMI_ARCHITECTURE (and the
+# host architecture by default), so choose the one that gives the platform of
+# FMI Library: x86_64 for an x86 platform name, or else the architecture in the
+# platform tuple. The code is still built for the target, e.g. 64-bit ARM code
+# in darwin64 with a stock FMI Library build on Apple silicon.
+if(FMI2_TEST_PLATFORM MATCHES "^([^-]+)-")
+    set(reference_fmus_fmi_architecture "${CMAKE_MATCH_1}")
+else()
+    set(reference_fmus_fmi_architecture "x86_64")
+endif()
+set(reference_fmus_v2_extra_args
+    "-DFMI_ARCHITECTURE=${reference_fmus_fmi_architecture}")
 set(reference_fmus_architecture "${CMAKE_SYSTEM_PROCESSOR}")
 if(APPLE)
-    # Reference-FMUs picks the architecture of the host, so tell it which
+    # Reference-FMUs builds for the architecture of the host, so tell it which
     # one we build for, e.g. x86_64 on an Apple silicon host.
     if(CMAKE_OSX_ARCHITECTURES)
         set(reference_fmus_architecture "${CMAKE_OSX_ARCHITECTURES}")
     endif()
     if(reference_fmus_architecture MATCHES "^(arm64|aarch64)$")
         list(APPEND reference_fmus_v2_extra_args
-            "-DFMI_ARCHITECTURE=aarch64"
             "-DCMAKE_OSX_ARCHITECTURES=arm64")
     elseif(reference_fmus_architecture STREQUAL "x86_64")
         list(APPEND reference_fmus_v2_extra_args
-            "-DFMI_ARCHITECTURE=x86_64"
             "-DCMAKE_OSX_ARCHITECTURES=x86_64")
     else()
         message(FATAL_ERROR
@@ -79,20 +108,6 @@ if(NOT DEFINED GEN_TEST_DATA_DIR)
 endif()
 include(PrepareDahlquistTestData)
 prepare_dahlquist_test_data()
-
-# Package the FMI 2 test FMUs that we build ourselves for the platform that
-# FMI Library looks for binaries for. This is the x86 platform name (e.g.
-# "linux64") or, on other platforms, the FMI 3 platform tuple (e.g.
-# "aarch64-darwin") if FMI Library was built accordingly.
-file(STRINGS "${FMILibrary_INCLUDE_DIRS}/fmilib_config.h" fmi2_platform_define
-    REGEX "^#define FMI2_PLATFORM ")
-string(REGEX REPLACE "^#define FMI2_PLATFORM \"([^\"]*)\".*$" "\\1"
-    FMI2_TEST_PLATFORM "${fmi2_platform_define}")
-if(NOT FMI2_TEST_PLATFORM)
-    message(FATAL_ERROR
-        "Could not read FMI2_PLATFORM from ${FMILibrary_INCLUDE_DIRS}/fmilib_config.h")
-endif()
-message(STATUS "FMI 2 test platform: ${FMI2_TEST_PLATFORM}")
 
 set(fmi2_derivative_binary_directory
     "${CMAKE_CURRENT_BINARY_DIR}/fmi2-derivative-binary")
@@ -197,11 +212,16 @@ endif()
 if(reference_fmus_v2_x86_folder_args)
     set(REFERENCE_FMUS_V2_X86_FOLDER_BINARY_DIR
         "${CMAKE_CURRENT_BINARY_DIR}/reference-fmus-v2-x86-folder-build")
+    set(dahlquist_x86_folder_fmu
+        "${REFERENCE_FMUS_V2_X86_FOLDER_BINARY_DIR}/fmus/Dahlquist.fmu")
     ExternalProject_Add(
         reference_fmus_v2_x86_folder_build
         SOURCE_DIR "${REFERENCE_FMUS_SOURCE_DIR}"
         BINARY_DIR "${REFERENCE_FMUS_V2_X86_FOLDER_BINARY_DIR}"
         STAMP_DIR "${CMAKE_CURRENT_BINARY_DIR}/reference-fmus-v2-x86-folder-stamp-${REFERENCE_FMUS_VERSION}"
+        # Ninja needs to know where the FMU comes from, as a custom command
+        # below depends on it.
+        BUILD_BYPRODUCTS "${dahlquist_x86_folder_fmu}"
         LIST_SEPARATOR "|"
         CMAKE_ARGS
             "-DFMI_VERSION=2"
@@ -209,8 +229,6 @@ if(reference_fmus_v2_x86_folder_args)
             ${reference_fmus_v2_x86_folder_args}
         INSTALL_COMMAND ""
         TEST_COMMAND "")
-    set(dahlquist_x86_folder_fmu
-        "${REFERENCE_FMUS_V2_X86_FOLDER_BINARY_DIR}/fmus/Dahlquist.fmu")
 endif()
 
 if(FMI2_TEST_PLATFORM STREQUAL "aarch64-darwin")
